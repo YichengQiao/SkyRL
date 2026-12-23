@@ -1,11 +1,20 @@
 import pytest
 import torch
+from peft import LoraConfig, get_peft_model
+from transformers import (
+    AutoModelForCausalLM,
+    Gemma4Config,
+    Gemma4ForConditionalGeneration,
+    LlamaConfig,
+)
 
+from skyrl.backends.skyrl_train.distributed import fsdp_strategy
 from skyrl.backends.skyrl_train.workers.model_wrapper import (
     HFModelWrapper,
     pad_input,
     unpad_input,
 )
+from skyrl.train.config import FSDPConfig
 
 
 @pytest.fixture
@@ -92,3 +101,76 @@ def test_meta_init_keeps_non_persistent_buffers_fp32(bf16: bool) -> None:
         if name.endswith("inv_freq"):
             inv_freq_seen = True
     assert inv_freq_seen, "expected at least one inv_freq buffer in the model"
+
+
+def test_gemma4_language_model_only(tmp_path):
+    """Load just the text backbone on both paths and round-trip a standalone text checkpoint."""
+    config = Gemma4Config(
+        text_config=dict(
+            vocab_size=64,
+            vocab_size_per_layer_input=64,
+            hidden_size_per_layer_input=8,
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            global_head_dim=16,
+        ),
+        vision_config=dict(
+            hidden_size=32,
+            intermediate_size=48,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            position_embedding_size=32,
+            use_clipped_linears=True,
+        ),
+        audio_config=dict(hidden_size=32, num_hidden_layers=1, num_attention_heads=2, output_proj_dims=32),
+    )
+    source = Gemma4ForConditionalGeneration(config)
+    source.save_pretrained(tmp_path)
+    text = HFModelWrapper(str(tmp_path), language_model_only=True, bf16=False).model
+    assert text.config.model_type == "gemma4_text"
+    torch.testing.assert_close(text.model.state_dict(), source.model.language_model.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(text.lm_head.weight, source.lm_head.weight, rtol=0, atol=0)
+
+    meta = HFModelWrapper(str(tmp_path), language_model_only=True, bf16=False, meta_init=True).model
+    assert meta.state_dict().keys() == text.state_dict().keys()
+    assert all(p.is_meta for p in meta.parameters())
+
+    text.save_pretrained(tmp_path / "text")
+    reloaded = AutoModelForCausalLM.from_pretrained(tmp_path / "text", use_kernels=False)
+    torch.testing.assert_close(reloaded.state_dict(), text.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tied,lora_head", [(False, False), (True, False), (True, True)])
+def test_fsdp_init_preserves_embedding_ties(monkeypatch, tied, lora_head):
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        tie_word_embeddings=tied,
+    )
+    model = AutoModelForCausalLM.from_config(config)
+    if lora_head:
+        model = get_peft_model(model, LoraConfig(r=2, target_modules=["lm_head"]))
+
+    def check_before_sharding(module, *_):
+        assert module.get_output_embeddings().weight.is_meta
+        assert (module.get_output_embeddings().weight is module.get_input_embeddings().weight) is tied
+
+    def load_on_cpu(module, state_dict, _):
+        module.load_state_dict(state_dict, assign=True)
+
+    monkeypatch.setattr(fsdp_strategy.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(fsdp_strategy, "apply_fsdp2", check_before_sharding)
+    monkeypatch.setattr(fsdp_strategy, "fsdp2_load_full_state_dict", load_on_cpu)
+    strategy = fsdp_strategy.FSDPStrategy(FSDPConfig())
+    strategy._fsdp_init_model(model)
+    assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) is tied

@@ -244,7 +244,21 @@ class FSDPStrategy(DistributedStrategy):
                     if buf is not None and not buf.is_meta:
                         non_persistent_snapshot[(sub_name, bname)] = buf.detach().clone()
 
+        # Moving to meta and assigning broadcast tensors can both break parameter sharing.
+        # Record the actual aliases, which can be under a LoRA base_layer rather than lm_head.
+        names_by_id = defaultdict(list)
+        for name, param in module.named_parameters(remove_duplicate=False):
+            names_by_id[id(param)].append(name)
+        tied_groups = [names for names in names_by_id.values() if len(names) > 1]
+
+        def restore_tied_weights():
+            for source, *aliases in tied_groups:
+                for alias in aliases:
+                    parent, _, attr = alias.rpartition(".")
+                    setattr(module.get_submodule(parent), attr, module.get_parameter(source))
+
         module.to(torch.device("meta"))
+        restore_tied_weights()
 
         if dist.get_rank() == 0:
             for (sub_name, bname), buf in non_persistent_snapshot.items():
@@ -253,6 +267,7 @@ class FSDPStrategy(DistributedStrategy):
 
         apply_fsdp2(module, fsdp_kwargs, self.fsdp_config)
         fsdp2_load_full_state_dict(module, full_state, cpu_offload)
+        restore_tied_weights()
         return module
 
     def _fsdp_init_train_model(self, model, optimizer, scheduler):

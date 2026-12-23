@@ -199,8 +199,13 @@ class HFModelWrapper(nn.Module):
 
             model_config = AutoConfig.from_pretrained(pretrain_or_model, trust_remote_code=True, **model_config_kwargs)
 
+            key_mapping = None
             if language_model_only:
                 logger.info("[VLM] language_model_only=True, skipping vision encoder initialization")
+                if model_config.model_type == "gemma4":
+                    # AutoModelForCausalLM dispatches the outer Gemma 4 config to the multimodal model.
+                    model_config = model_config.text_config
+                    key_mapping = {r"^model\.language_model\.": "model."}
             else:
                 self.is_vlm = (
                     hasattr(model_config, "vision_config") and getattr(model_config, "vision_config") is not None
@@ -238,6 +243,7 @@ class HFModelWrapper(nn.Module):
                 self.model = model_class.from_pretrained(
                     pretrain_or_model,
                     config=model_config,
+                    key_mapping=key_mapping,
                     trust_remote_code=True,
                     attn_implementation=self.attn_implementation,
                     quantization_config=nf4_config,
@@ -248,6 +254,10 @@ class HFModelWrapper(nn.Module):
                     # different numerics. Keep the plain torch modules on every rank.
                     use_kernels=False,
                 )
+                if key_mapping is not None:
+                    # Otherwise save_pretrained reverses the load-time rename, pairing multimodal
+                    # weight names with a text-only config. Use the text model's native conversions.
+                    self.model._weight_conversions = None
 
             # gpt oss
             if Version(transformers.__version__) >= Version("4.56.2"):
