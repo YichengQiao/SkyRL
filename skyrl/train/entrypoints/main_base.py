@@ -82,6 +82,7 @@ class BasePPOExp:
             datasets=self.cfg.data.train_data,
             tokenizer=self.tokenizer,
             max_prompt_length=self.cfg.trainer.max_prompt_length,
+            chat_template_kwargs=self.cfg.generator.chat_template_kwargs,
             num_workers=8,
         )
         # make sure the dataset is large enough to train on
@@ -101,6 +102,7 @@ class BasePPOExp:
                 datasets=self.cfg.data.val_data,
                 tokenizer=self.tokenizer,
                 max_prompt_length=self.cfg.trainer.max_prompt_length,
+                chat_template_kwargs=self.cfg.generator.chat_template_kwargs,
                 num_workers=8,
             )
             return prompts_dataset

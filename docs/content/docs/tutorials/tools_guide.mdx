@@ -78,6 +78,31 @@ result = search_tools.execute_tool("search", "Context to search")
 
 ```
 
+## Showing tools to the model
+
+Registering a `ToolGroup` lets the environment execute a tool. The model also needs its name,
+arguments, and calling convention in the prompt. SkyRL-Gym does not turn registered methods
+into a system message automatically.
+
+If the tokenizer's chat template accepts `tools` and every example uses the same tools,
+pass their schemas to the non-batched generator. For example, add these overrides to your launch command.
+
+```bash
+generator.batched=false \
+  'generator.chat_template_kwargs.tools=[{type: function, function: {name: lookup, description: Look up the population of a city., parameters: {type: object, properties: {city: {type: string}}, required: [city]}}}]'
+```
+
+The template decides where the description appears. Check the rendered text with
+`tokenizer.apply_chat_template(prompt, tools=tools, tokenize=False, add_generation_prompt=True)`
+using the same list of schemas. Your environment must still parse the model's call and execute
+the matching tool.
+
+For per-example tools or a custom call format, include the instructions in each dataset prompt
+instead. For example, the [Search example](/docs/examples/search) teaches the model to use
+`<search>...</search>` tags. Training and validation filter prompts against
+`trainer.max_prompt_length` with the configured template arguments. Text added later by
+`env.init()` is outside that check.
+
 ## Environment Integration
 
 Tools groups can be integrated into any environment in SkyGym-RL. The base environment class for text-based environments is `BaseTextEnv`, which provides simple utilities for managing and using multiple tool groups in a single environment.

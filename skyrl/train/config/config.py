@@ -1793,7 +1793,7 @@ class GeneratorConfig(BaseConfig):
     chat_template: ChatTemplateConfig = field(default_factory=ChatTemplateConfig)
     """Custom chat template configuration, if needed."""
     chat_template_kwargs: Dict[str, Any] = field(default_factory=dict)
-    """Kwargs passed to ``tokenizer.apply_chat_template``.
+    """Kwargs passed to ``tokenizer.apply_chat_template`` during prompt length filtering and generation.
     Requires non-batched generation: a non-empty value with ``batched=True`` raises."""
     sampling_params: SamplingParams = field(default_factory=SamplingParams)
     """Sampling parameters used during the trajectory generation phase."""

@@ -53,6 +53,28 @@ def test_prompt_dataset_filtering(mock_load_dataset, mock_tokenizer, sample_data
     assert extra == {"answer": "a1"}
 
 
+@patch("datasets.load_dataset")
+def test_prompt_filter_counts_template_tools(mock_load_dataset):
+    class ToolTokenizer:
+        def apply_chat_template(self, prompt, *, tools=None, add_generation_prompt, tokenize, return_dict):
+            assert add_generation_prompt and tokenize and not return_dict
+            # The template adds one token per tool, plus the generation prompt.
+            return [0] * (len(prompt) + len(tools or []) + 1)
+
+    mock_load_dataset.return_value = {"train": Dataset.from_dict({"prompt": ["abc", "abcd"]})}
+    dataset = PromptDataset(
+        datasets="tools.jsonl",
+        tokenizer=ToolTokenizer(),
+        max_prompt_length=5,
+        num_workers=1,
+        chat_template_kwargs={"tools": [{"type": "function", "function": {"name": "lookup"}}]},
+    )
+
+    # Both prompts fit without the tool. Only the first fits with it, exactly at the limit.
+    assert len(dataset) == 1
+    assert dataset[0][0] == "abc"
+
+
 def test_collate_fn():
     dataset = PromptDataset.__new__(PromptDataset)  # Bypass __init__
     sample_data = [("prompt 1", "env", {"answer": "a1"}, "1"), ("prompt 2", "env", {"answer": "a2"}, "2")]
