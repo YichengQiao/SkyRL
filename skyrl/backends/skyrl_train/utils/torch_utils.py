@@ -182,6 +182,8 @@ def masked_mean(tensor: torch.Tensor, mask: torch.Tensor | None, dim: int | None
     """Compute the mean of tensor elements, optionally masked and reduced along a dimension."""
     if mask is None:
         return tensor.mean(axis=dim)
+    # Zero weight must exclude NaN and infinity before multiplying by the weights.
+    tensor = torch.where(mask.bool(), tensor, 0)
     return (tensor * mask).sum(axis=dim) / mask.sum(axis=dim).clamp(min=1.0)
 
 

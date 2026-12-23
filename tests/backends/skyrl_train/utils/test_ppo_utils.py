@@ -102,6 +102,36 @@ def test_compute_approx_kl_applies_loss_mask(kl_estimator_type: str) -> None:
     ), f"{kl_estimator_type}: soft mask scaling not preserved: {kld[:, :3]} vs {expected_kept}"
 
 
+@pytest.mark.parametrize("estimator", [compute_reinforce_plus_plus_outcome_advantage, compute_gae_advantage_return])
+@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), -float("inf")])
+def test_whitening_ignores_nonfinite_padding(estimator, bad_reward):
+    # The first row has a padded tail, the last row is entirely padding.
+    rewards = torch.tensor([[1.0, 0.0], [0.0, 2.0], [0.0, 0.0]])
+    mask = torch.tensor([[1, 0], [1, 1], [0, 0]])
+    kwargs = dict(response_mask=mask, gamma=0.9, values=torch.zeros_like(rewards), lambd=0.95)
+    expected_adv, expected_returns = estimator(token_level_rewards=rewards, **kwargs)
+
+    padded = rewards.masked_fill(mask == 0, bad_reward)
+    adv, returns = estimator(token_level_rewards=padded, **kwargs)
+
+    torch.testing.assert_close(adv, expected_adv)
+    torch.testing.assert_close(returns, expected_returns)
+
+
+@pytest.mark.parametrize("estimator", [compute_reinforce_plus_plus_outcome_advantage, compute_gae_advantage_return])
+@pytest.mark.parametrize("bad_reward", [float("nan"), float("inf"), -float("inf")])
+def test_whitening_rejects_nonfinite_active_reward(estimator, bad_reward):
+    rewards = torch.tensor([[0.0, bad_reward], [0.0, 2.0]])
+    with pytest.raises(ValueError, match="Non-finite reward at row 0, token 1"):
+        estimator(
+            token_level_rewards=rewards,
+            response_mask=torch.ones_like(rewards),
+            gamma=1.0,
+            values=torch.zeros_like(rewards),
+            lambd=1.0,
+        )
+
+
 def test_compute_reinforce_plus_plus_outcome_advantage_returns_and_masking():
     """REINFORCE++ returns should be discounted sums with reset after EOS; advantages masked."""
     token_level_rewards = torch.tensor([[1.0, 2.0, 3.0]])

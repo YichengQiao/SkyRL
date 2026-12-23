@@ -7,7 +7,19 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_cross_entropy_from_log_probs,
     chunked_entropy_from_logits,
     logprobs_from_logits,
+    masked_mean,
 )
+
+
+def test_masked_mean_ignores_nonfinite_values_at_zero_weight():
+    values = torch.tensor([[2.0, float("nan"), 6.0], [float("inf"), -float("inf"), 1.0]], requires_grad=True)
+    mask = torch.tensor([[0.25, 0.0, 0.75], [0.0, 0.0, 0.0]])
+
+    means = masked_mean(values, mask, dim=-1)
+
+    torch.testing.assert_close(means, torch.tensor([5.0, 0.0]))
+    means.sum().backward()
+    torch.testing.assert_close(values.grad, mask)
 
 
 def test_chunked_cross_entropy_from_logprobs():

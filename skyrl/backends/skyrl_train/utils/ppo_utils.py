@@ -1306,6 +1306,16 @@ def apply_loss_reduction_to_advantages_minibatch(
     return normalized_advantages
 
 
+def _prepare_rewards_for_whitening(rewards: torch.Tensor, response_mask: torch.Tensor) -> torch.Tensor:
+    # A non-finite padded reward can reach earlier tokens in the reverse scan, before whitening applies the mask.
+    nonfinite = ~torch.isfinite(rewards)
+    invalid = nonfinite & response_mask.bool()
+    if invalid.any():
+        row, token = invalid.nonzero()[0].tolist()
+        raise ValueError(f"Non-finite reward at row {row}, token {token} before advantage whitening.")
+    return rewards.masked_fill(nonfinite, 0.0)
+
+
 # NOTE (erictang000): below ported from verl
 @register_advantage_estimator(AdvantageEstimator.REINFORCE_PP)
 def compute_reinforce_plus_plus_outcome_advantage(
@@ -1327,6 +1337,7 @@ def compute_reinforce_plus_plus_outcome_advantage(
         - returns: Float[torch.Tensor, "batch_size response_len"]
     """
     with torch.no_grad():
+        token_level_rewards = _prepare_rewards_for_whitening(token_level_rewards, response_mask)
         returns = torch.zeros_like(token_level_rewards)
         running_return = 0
 
@@ -1410,6 +1421,7 @@ def compute_gae_advantage_return(
     Adapted from https://github.com/huggingface/trl/blob/main/trl/trainer/ppo_trainer.py
     """
     with torch.no_grad():
+        token_level_rewards = _prepare_rewards_for_whitening(token_level_rewards, response_mask)
         lastgaelam = 0
         advantages_reversed = []
         gen_len = token_level_rewards.shape[-1]
