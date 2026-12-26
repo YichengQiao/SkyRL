@@ -381,9 +381,10 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
         for name, submodule in __prefix_submodules(fsdp_module, prefix):
             if name.endswith(".model") or name.endswith(".layers"):
                 continue
-            sub_lora_params = get_peft_model_state_dict(fsdp_module, state_dict=submodule.state_dict())
+            # PEFT 0.21 matches tuner layers by their full paths in the parent model.
+            sub_lora_params = get_peft_model_state_dict(fsdp_module, state_dict=submodule.state_dict(prefix=f"{name}."))
             sub_lora_params = {
-                f"{name}.{param_name}": (
+                param_name: (
                     param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
                 )
                 for param_name, param in sub_lora_params.items()
