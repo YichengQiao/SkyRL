@@ -83,6 +83,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dist_optim_te_load_state_
 from skyrl.backends.skyrl_train.patches.megatron.patch_distopt_mixed_dtype_group_index import (
     apply_distopt_mixed_dtype_group_index_patch,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_cudnn_causal_offsets import (
+    apply_dsa_cudnn_causal_offsets_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_head_full import (
     apply_dsa_head_full_patch,
 )
@@ -181,6 +184,7 @@ from skyrl.backends.skyrl_train.workers.megatron.model_flops import (
 
 apply_shared_expert_lora_tp_patch()
 apply_dsa_hybrid_indexer_patch()
+apply_dsa_cudnn_causal_offsets_patch()
 apply_dist_ckpt_exchange_wait_patch()
 apply_dist_optim_te_load_state_dict_patch()
 apply_dsa_head_full_patch()

@@ -25,6 +25,7 @@ Tests for this folder mirror its layout, so they are found and deleted together 
 | `gpu_ci/patches/megatron/test_dsa_index_share_recompute.py` | `patch_dsa_index_share.py` |
 | `gpu_ci/patches/megatron/test_shared_expert_lora_tp.py` | `patch_shared_expert_lora_tp.py` |
 | `gpu_ci/patches/megatron/test_dsa_head_full.py` | `patch_dsa_head_full.py` all-to-alls vs megatron-core's and an all-gather reference (TP 2 and 4) |
+| `gpu_ci/patches/megatron/test_dsa_cudnn_causal_offsets.py` | `patch_dsa_cudnn_causal_offsets.py`: cuDNN indexer top-k under packed CP (2 and 4) vs brute force |
 | `patches/megatron/test_dsa_hybrid_indexer.py` (CPU) | `patch_dsa_hybrid_indexer.py` hook resolution, fake backends |
 | `patches/megatron/test_distopt_mixed_dtype_group_index.py` (CPU) | `patch_distopt_mixed_dtype_group_index.py` index rebuild |
 | `patches/megatron/test_clip_grads_mixed_dtype.py` (CPU) | `patch_clip_grads_mixed_dtype.py` dtype split and the `multi_tensor_applier` wrapper |
@@ -366,6 +367,19 @@ dist-checkpoint saving raises `TypeError`.
   silent no-op if Bridge drops `PackedPerExpertLinear`, so check the class still exists.
 - **Remove:** the `apply_packed_per_expert_sharded_state_dict_patch()` call and import in
   `megatron_worker.py`, and the module.
+
+### `patch_dsa_cudnn_causal_offsets.py`: NVIDIA/Megatron-LM#8539
+
+With `dsa_kernel_backend="cudnn"` and CP > 1, megatron-core calls cuDNN's `indexer_forward_wrapper` without
+`q_causal_offsets` and expects bottom-right causal alignment. cuDNN frontend >= 1.26 aligns top-left by
+default, so most rows silently got a wrong top-k. The patch fills in the offsets.
+`SKYRL_DSA_INDEXER_BACKEND=tilelang` does not avoid the bug without index sharing (`dsa_indexer_topk_freq=1`):
+that path uses cuDNN's own indexer.
+- **Landed?** Self-checking: a no-op with a warning once `dsa_cudnn_kernels.py` contains `q_causal_offsets`.
+  Then check that both packed CP scorers pass it (`_indexer_topk_multi_packed_cp_thd` and
+  `_indexer_topk_single_packed_cp_segments`).
+- **Remove:** the `apply_dsa_cudnn_causal_offsets_patch()` call and import in `megatron_worker.py`, the
+  module, and the test's line in `ci/gpu_ci_run_h100.sh`. Run its GPU test without the patch call before you delete the test.
 
 ### `patch_dsa_hybrid_indexer.py`: SkyRL-only, no upstream counterpart
 

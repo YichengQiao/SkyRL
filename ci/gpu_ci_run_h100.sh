@@ -50,7 +50,8 @@ if [[ "$shard" == other || "$shard" == all ]]; then
         "$test_root/megatron/test_qwen38_qsa_long_context.py" \
         "$test_root/megatron/test_mtp_draft_loss_tp_pp_cp.py" \
         "$test_root/megatron/test_mtp_first_depth_kv.py" \
-        "$test_root/patches/megatron/test_triton_kernels_int64_offsets.py"
+        "$test_root/patches/megatron/test_triton_kernels_int64_offsets.py" \
+        "$test_root/patches/megatron/test_dsa_cudnn_causal_offsets.py"
     # The MTP weight-sync case of test_megatron_worker.py (the file's only h100 test). Its sharded_rdt sync needs
     # libfabric >= 2.6.0amzn1.0 in the CI image (issue 2850).
     run uv run --directory . --isolated --extra dev --extra megatron pytest -s -vvv \
