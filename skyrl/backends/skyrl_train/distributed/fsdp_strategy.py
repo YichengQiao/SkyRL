@@ -367,6 +367,18 @@ class FSDPStrategy(DistributedStrategy):
         lora_params = layered_summon_lora_params(model)
 
         if self.is_rank_0():
+            if getattr(model, "_skyrl_gemma4_multimodal_base", False):
+                # Undo the text-only load mapping for the original base, leaving lm_head untouched.
+                lora_params = {
+                    key.replace("base_model.model.model.", "base_model.model.model.language_model.", 1): value
+                    for key, value in lora_params.items()
+                }
+                # Bare projection names also match the audio and vision towers on reload.
+                peft_config["target_modules"] = sorted(
+                    name.replace("model.", "model.language_model.", 1)
+                    for name in model.base_model.targeted_module_names
+                )
+                peft_config["exclude_modules"] = None  # Already reflected in the exact list above.
             save_file(lora_params, os.path.join(lora_save_path, "adapter_model.safetensors"))
             with io.open_file(os.path.join(lora_save_path, "adapter_config.json"), "w") as f:
                 json.dump(peft_config, f, ensure_ascii=False, indent=4)

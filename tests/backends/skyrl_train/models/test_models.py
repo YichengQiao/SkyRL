@@ -1,6 +1,11 @@
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
+from peft import (
+    AutoPeftModelForCausalLM,
+    LoraConfig,
+    get_peft_model,
+    get_peft_model_state_dict,
+)
 from transformers import (
     AutoModelForCausalLM,
     Gemma4Config,
@@ -103,8 +108,8 @@ def test_meta_init_keeps_non_persistent_buffers_fp32(bf16: bool) -> None:
     assert inv_freq_seen, "expected at least one inv_freq buffer in the model"
 
 
-def test_gemma4_language_model_only(tmp_path):
-    """Load just the text backbone on both paths and round-trip a standalone text checkpoint."""
+@pytest.fixture
+def gemma4_source(tmp_path):
     config = Gemma4Config(
         text_config=dict(
             vocab_size=64,
@@ -133,6 +138,12 @@ def test_gemma4_language_model_only(tmp_path):
     )
     source = Gemma4ForConditionalGeneration(config)
     source.save_pretrained(tmp_path)
+    return source
+
+
+def test_gemma4_language_model_only(tmp_path, gemma4_source):
+    """Load just the text backbone on both paths and round-trip a standalone text checkpoint."""
+    source = gemma4_source
     text = HFModelWrapper(str(tmp_path), language_model_only=True, bf16=False).model
     assert text.config.model_type == "gemma4_text"
     torch.testing.assert_close(text.model.state_dict(), source.model.language_model.state_dict(), rtol=0, atol=0)
@@ -145,6 +156,39 @@ def test_gemma4_language_model_only(tmp_path):
     text.save_pretrained(tmp_path / "text")
     reloaded = AutoModelForCausalLM.from_pretrained(tmp_path / "text", use_kernels=False)
     torch.testing.assert_close(reloaded.state_dict(), text.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("standalone,with_head", [(False, False), (False, True), (True, False)])
+def test_gemma4_text_lora_roundtrip(tmp_path, gemma4_source, monkeypatch, standalone, with_head):
+    """An adapter must reload against its recorded base without adding adapters to the towers."""
+    base = tmp_path
+    if standalone:
+        base = tmp_path / "text"
+        HFModelWrapper(str(tmp_path), language_model_only=True, bf16=False).model.save_pretrained(base)
+    targets = ["q_proj", "v_proj", "lm_head"] if with_head else ["q_proj", "v_proj"]
+    model = HFModelWrapper(
+        str(base), language_model_only=True, bf16=False, lora_rank=2, lora_alpha=4, target_modules=targets
+    ).model.eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name:
+                param.fill_(0.1)
+    expected = get_peft_model_state_dict(model)
+    monkeypatch.setattr(fsdp_strategy.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(fsdp_strategy.dist, "barrier", lambda: None)
+    fsdp_strategy.FSDPStrategy(FSDPConfig())._save_lora_adapters(model, str(tmp_path))
+
+    reloaded = AutoPeftModelForCausalLM.from_pretrained(str(tmp_path / "lora_adapter")).eval()
+    assert model.peft_config["default"].target_modules == set(targets)
+    actual = {
+        name.replace(".model.language_model.", ".model."): value
+        for name, value in get_peft_model_state_dict(reloaded).items()
+    }
+    assert sum(".lora_" in key for key in expected) == (10 if with_head else 8)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    tokens = torch.tensor([[2, 12, 7, 8]])
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(tokens).logits, model(tokens).logits)
 
 
 @pytest.mark.parametrize("tied,lora_head", [(False, False), (True, False), (True, True)])

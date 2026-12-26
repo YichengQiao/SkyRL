@@ -298,6 +298,9 @@ class HFModelWrapper(nn.Module):
                     init_lora_weights=True if lora_init_method == "kaiming" else lora_init_method,
                 )
                 self.model = get_peft_model(self.model, lora_config)
+                if key_mapping is not None:
+                    # PEFT still points to the multimodal base when reloading this text-only adapter.
+                    self.model._skyrl_gemma4_multimodal_base = True
 
                 if load_in_4bit:
                     for name, module in self.model.named_modules():
