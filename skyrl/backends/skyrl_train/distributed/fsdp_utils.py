@@ -23,6 +23,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from omegaconf import DictConfig
 from packaging import version
+from peft import LoraConfig
 from peft.utils.save_and_load import get_peft_model_state_dict
 from torch.distributed import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
@@ -360,6 +361,12 @@ class PrecisionType:
             return "bf16"
         else:
             raise RuntimeError(f"unexpected precision: {precision}")
+
+
+def lora_config_for_export(config: LoraConfig) -> dict:
+    """Match PEFT's save_pretrained for both local and remote adapter exports."""
+    # PEFT stores lists of module names as sets, but regex selectors must stay strings.
+    return {key: sorted(value) if isinstance(value, set) else value for key, value in config.to_dict().items()}
 
 
 # Reference: https://github.com/volcengine/verl/blob/main/verl/utils/fsdp_utils.py
