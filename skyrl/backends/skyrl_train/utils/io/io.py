@@ -159,7 +159,7 @@ def local_work_dir(output_path: str):
     Context manager that provides a local working directory.
 
     For local paths, returns the path directly.
-    For cloud paths, creates a temporary directory and uploads content at the end.
+    For cloud paths, uploads the temporary directory only if the block exits successfully.
 
     Args:
         output_path: The final destination path (local or cloud)
@@ -171,16 +171,13 @@ def local_work_dir(output_path: str):
         with local_work_dir("s3://bucket/model") as work_dir:
             # Save files to work_dir
             model.save_pretrained(work_dir)
-            # Files are automatically uploaded to s3://bucket/model at context exit
+            # Files are uploaded to s3://bucket/model on successful exit.
     """
     if is_cloud_path(output_path):
         with tempfile.TemporaryDirectory() as temp_dir:
-            try:
-                yield temp_dir
-            finally:
-                # Upload everything from temp_dir to cloud path
-                upload_directory(temp_dir, output_path)
-                logger.info(f"Uploaded directory contents to {output_path}")
+            yield temp_dir
+            upload_directory(temp_dir, output_path)
+            logger.info(f"Uploaded directory contents to {output_path}")
     else:
         # For local paths, ensure directory exists and use it directly
         makedirs(output_path, exist_ok=True)

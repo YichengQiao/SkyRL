@@ -334,6 +334,18 @@ class TestContextManagers:
         # First argument should be the temp directory we worked with
         assert call_args[0] == work_dir  # This will be the temp dir
 
+    @pytest.mark.parametrize("cloud_path", ["s3://bucket/model", "gs://bucket/model", "gcs://bucket/model"])
+    @patch("skyrl.backends.skyrl_train.utils.io.io.upload_directory")
+    def test_local_work_dir_skips_upload_on_write_failure(self, mock_upload_directory, cloud_path):
+        with pytest.raises(OSError, match="optimizer save failed"):
+            with local_work_dir(cloud_path) as work_dir:
+                with open(os.path.join(work_dir, "model.pt"), "wb") as f:
+                    f.write(b"weights")
+                raise OSError("optimizer save failed")
+
+        mock_upload_directory.assert_not_called()
+        assert not os.path.exists(work_dir)
+
     def test_local_read_dir_local_path(self):
         """Test local_read_dir with a local path."""
         with tempfile.TemporaryDirectory() as temp_dir:
