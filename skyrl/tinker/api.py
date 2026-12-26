@@ -772,7 +772,7 @@ class ForwardBackwardInput(BaseModel):
         "gspo": {"clip_low_threshold", "clip_high_threshold"},
         "cispo": {"clip_low_threshold", "clip_high_threshold"},
         "ppo_critic": {"value_clip"},
-        "dppo": {"delta_low", "delta_high"},
+        "dppo": {"delta_low", "delta_high", "ratio_cap"},
     }
 
     data: list[Datum]

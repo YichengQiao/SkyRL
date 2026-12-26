@@ -277,7 +277,8 @@ def _rollout_routes(groups: List[List[_Row]], real: List[_Row]) -> Optional[List
         raise ValueError(f"{missing} of {len(real)} trained paths have no routed experts")
     shaped = next((row.routes for row in real if row.routes is not None), None)
     if shaped is None:
-        # Nothing trains, and no shape to pad the rest with: this step replays nothing.
+        # Nothing trains, and no shape to pad the rest with: this call replays nothing. Concatenated with calls
+        # that do (the fully-async trainer generates a group per call), its rows get dummy routes there.
         return None
     # A row without routes gets one route of distinct experts, as the trainer's own padding does
     # (``replay_padding_row``): Megatron's dispatcher needs ``tokens * topk`` distinct slots.

@@ -1160,7 +1160,9 @@ class SkyRLTrainBackend(AbstractBackend):
             # worker-side OmegaConf merge lands them on AlgorithmConfig.dppo.
             normalized_config = dict(loss_fn_config or {})
             dppo_overrides = {
-                key: normalized_config.pop(key) for key in ("delta_low", "delta_high") if key in normalized_config
+                key: normalized_config.pop(key)
+                for key in ("delta_low", "delta_high", "ratio_cap")
+                if key in normalized_config
             }
             if dppo_overrides:
                 normalized_config["dppo"] = dppo_overrides

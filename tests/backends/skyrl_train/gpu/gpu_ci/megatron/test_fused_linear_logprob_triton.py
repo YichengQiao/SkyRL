@@ -26,7 +26,6 @@ from skyrl.backends.skyrl_train.distributed.megatron.active_spans import (
     _coalesced_active_spans,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton import (
-    TRITON_AVAILABLE,
     FusedLinearLogprobTriton,
 )
 
@@ -34,7 +33,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.fused_linear_logprob_triton
 pytestmark = [
     pytest.mark.megatron,
     pytest.mark.skipif(
-        not (torch.cuda.is_available() and TRITON_AVAILABLE),
+        not torch.cuda.is_available(),
         reason="Triton fused LM-head log-prob requires a CUDA device and triton",
     ),
 ]
@@ -42,6 +41,49 @@ pytestmark = [
 
 def _kernel_source() -> str:
     return Path(fused_linear_logprob_triton.__file__).read_text()
+
+
+@pytest.mark.parametrize("with_entropy", [False, True])
+@pytest.mark.parametrize("with_active_mask", [False, True])
+def test_confident_fused_logits_preserve_small_gradients(with_entropy, with_active_mask):
+    from skyrl.backends.skyrl_train.utils.numerics import log_softmax
+
+    hidden = torch.zeros(1, 17, 128, device="cuda")
+    hidden[..., 0] = 1.0
+    hidden.requires_grad_(True)
+    weight = torch.zeros(2051, 128, device="cuda")
+    weight[1:, 0] = -80.0
+    weight.requires_grad_(True)
+    target = torch.zeros(1, 17, device="cuda", dtype=torch.long)
+    active = torch.arange(17, device="cuda").reshape(1, -1) % 2 == 0 if with_active_mask else None
+    output = FusedLinearLogprobTriton.apply(
+        hidden, weight, target, 0, weight.shape[0], 17, None, False, active, None, with_entropy, with_entropy
+    )
+    if with_entropy:
+        logprobs, entropy = output
+        loss = logprobs.sum() + 0.2 * entropy.sum()
+    else:
+        logprobs = output
+        loss = logprobs.sum()
+    loss.backward()
+
+    ref_hidden = hidden.detach().double().requires_grad_(True)
+    ref_weight = weight.detach().double().requires_grad_(True)
+    log_p = log_softmax(ref_hidden @ ref_weight.T)
+    expected = log_p[..., 0]
+    if active is not None:
+        expected = expected.masked_fill(~active, 0.0)
+    ref_loss = expected.sum()
+    if with_entropy:
+        ref_entropy = -(log_p.exp() * log_p).sum(-1)
+        if active is not None:
+            ref_entropy = ref_entropy.masked_fill(~active, 0.0)
+        ref_loss = ref_loss + 0.2 * ref_entropy.sum()
+        torch.testing.assert_close(entropy.double(), ref_entropy, rtol=2e-4, atol=0)
+    ref_loss.backward()
+    torch.testing.assert_close(logprobs.double(), expected, rtol=2e-4, atol=0)
+    torch.testing.assert_close(hidden.grad.double(), ref_hidden.grad, rtol=2e-4, atol=0)
+    torch.testing.assert_close(weight.grad.double(), ref_weight.grad, rtol=2e-4, atol=0)
 
 
 def _load_schedule_symbols() -> dict[str, object]:
@@ -404,8 +446,8 @@ def test_fused_triton_matches_stock_logits_path(dtype_str, world_size, chunk_siz
     results = _run(world_size, chunk_size, with_oov, dtype_str)
     assert len(results) == world_size
     for rank, r in results.items():
-        # The adapter forces fp32 log-probs regardless of input dtype (matches the pure-torch contract).
-        assert r["lp_dtype"] == "torch.float32", r
+        # The adapter forces fp64 log-probs regardless of input dtype (matches the pure-torch contract).
+        assert r["lp_dtype"] == "torch.float64", r
         assert r["fwd_ok"], f"forward mismatch rank={rank}: {r}"
         assert r["gh_ok"], f"grad-hidden mismatch rank={rank}: {r}"
         assert r["gw_ok"], f"grad-weight mismatch rank={rank}: {r}"
@@ -486,11 +528,12 @@ def test_adapter_reuses_projection_for_no_grad_entropy(with_active_mask) -> None
     assert not entropy.requires_grad
     # Entropy specialization may change fp32 reduction order by one rounding step.
     torch.testing.assert_close(logprobs, baseline_logprobs, atol=2e-6, rtol=2e-6)
-    torch.testing.assert_close(logprobs, expected_logprobs, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(logprobs.float(), expected_logprobs, atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(entropy, expected_entropy, atol=2e-2, rtol=2e-2)
     (-logprobs.sum()).backward()
-    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=0, rtol=0)
-    torch.testing.assert_close(leaf_weight.grad, baseline_weight.grad, atol=2e-4, rtol=2e-3)
+    # Backward reads the saved log-probs, so that rounding step can move a bf16 gradient by one ulp (2**-7 relative).
+    torch.testing.assert_close(leaf_hidden.grad, baseline_hidden.grad, atol=1e-5, rtol=1e-2)
+    torch.testing.assert_close(leaf_weight.grad, baseline_weight.grad, atol=2e-4, rtol=1e-2)
     if active_mask is not None:
         assert torch.count_nonzero(logprobs[~active_mask]) == 0
         assert torch.count_nonzero(entropy[~active_mask]) == 0
@@ -547,7 +590,7 @@ def test_adapter_entropy_loss_gradients_match_materialized_reference(with_active
     ((reference_selected * logprob_seed).sum() + (reference_entropy * entropy_seed).sum()).backward()
 
     assert entropy.requires_grad
-    torch.testing.assert_close(logprobs, reference_selected, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(logprobs.float(), reference_selected, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(entropy, reference_entropy, atol=2e-3, rtol=2e-3)
     torch.testing.assert_close(leaf_hidden.grad, reference_hidden.grad, atol=3e-3, rtol=3e-3)
     torch.testing.assert_close(leaf_weight.grad, reference_weight.grad, atol=3e-3, rtol=3e-3)
@@ -668,6 +711,7 @@ def test_epilogue_handles_strongly_negative_logits(logit_offset, with_active_mas
             labels,
             maximum,
             accumulate,
+            logprobs,
             entropy_b,
             False,
             1.0,

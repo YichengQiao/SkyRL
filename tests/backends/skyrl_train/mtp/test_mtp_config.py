@@ -296,3 +296,24 @@ def test_mtp_lr_validation():
     for enabled in (True, False):
         with pytest.raises(ValueError, match="must be > 0"):
             MTPConfig(enabled=enabled, lr=0.0)
+
+
+def test_mtp_lr_warmup_steps_needs_an_own_lr():
+    cfg = SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.lr=1e-4", "trainer.mtp.lr_warmup_steps=10"])
+    assert cfg.trainer.mtp.lr_warmup_steps == 10
+    for bad in (["trainer.mtp.lr_warmup_steps=10"], ["trainer.mtp.lr=1e-4", "trainer.mtp.lr_warmup_steps=-1"]):
+        with pytest.raises(ValueError, match="trainer.mtp.lr_warmup_steps must be >= 0 and needs trainer.mtp.lr"):
+            SkyRLTrainConfig.from_cli_overrides(bad)
+
+
+def test_mtp_depth_attention_and_depth_loss_gamma():
+    cfg = SkyRLTrainConfig.from_cli_overrides([])
+    assert (cfg.trainer.mtp.depth_attention, cfg.trainer.mtp.depth_loss_gamma) == ("first_depth_kv", None)
+    cfg = SkyRLTrainConfig.from_cli_overrides(
+        ["trainer.mtp.depth_attention=unrolled", "trainer.mtp.depth_loss_gamma=2"]
+    )
+    assert (cfg.trainer.mtp.depth_attention, cfg.trainer.mtp.depth_loss_gamma) == ("unrolled", 2.0)
+    with pytest.raises(ValueError, match="trainer.mtp.depth_attention must be one of"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.depth_attention=chain"])
+    with pytest.raises(ValueError, match="trainer.mtp.depth_loss_gamma must be > 0"):
+        SkyRLTrainConfig.from_cli_overrides(["trainer.mtp.depth_loss_gamma=0"])

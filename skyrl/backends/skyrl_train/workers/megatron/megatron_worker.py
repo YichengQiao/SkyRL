@@ -83,6 +83,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dist_optim_te_load_state_
 from skyrl.backends.skyrl_train.patches.megatron.patch_distopt_mixed_dtype_group_index import (
     apply_distopt_mixed_dtype_group_index_patch,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_cudnn_causal_offsets import (
+    apply_dsa_cudnn_causal_offsets_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_head_full import (
     apply_dsa_head_full_patch,
 )
@@ -181,6 +184,7 @@ from skyrl.backends.skyrl_train.workers.megatron.model_flops import (
 
 apply_shared_expert_lora_tp_patch()
 apply_dsa_hybrid_indexer_patch()
+apply_dsa_cudnn_causal_offsets_patch()
 apply_dist_ckpt_exchange_wait_patch()
 apply_dist_optim_te_load_state_dict_patch()
 apply_dsa_head_full_patch()
@@ -607,6 +611,15 @@ class MegatronWorker:
                 "policy.megatron_config.mtp_num_layers to force-build fresh heads."
             )
         if getattr(provider, "mtp_num_layers", None):
+            if self.cfg.mtp.enabled:
+                from skyrl.backends.skyrl_train.mtp.hidden_capture import (
+                    validate_depth_attention,
+                    validate_train_depths,
+                )
+
+                # Reject a train_depths the head count can't unroll now, not at the first training step.
+                validate_train_depths(provider.mtp_num_layers, self.cfg.mtp.train_depths)
+                validate_depth_attention(hf_config, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
             # Disable Megatron's native in-forward MTP loss (must run before any forward)
             # or it back-props into the policy trunk and collapses entropy. See native_loss_patch.py.
             from skyrl.backends.skyrl_train.mtp.native_loss_patch import (
@@ -1224,6 +1237,11 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
             experts_shared_outer_loras=self.cfg.policy.megatron_config.lora_config.experts_shared_outer_loras,
             bf16=self.cfg.bf16,
         )
+        if self.cfg.mtp.enabled:
+            from skyrl.backends.skyrl_train.mtp.hidden_capture import validate_mtp_layer
+
+            for chunk in self.actor_module:
+                validate_mtp_layer(chunk, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention)
         self._maybe_setup_expert_nvfp4()
         self._maybe_setup_kv_cache_qat()
 
@@ -1273,6 +1291,8 @@ class MegatronPolicyWorkerBase(MegatronWorker, PolicyWorkerBase):
                 optimizer=self.optimizer,
                 config=self.cfg.policy.optimizer_config,
                 num_training_steps=num_training_steps,
+                mtp_max_lr=mtp_lr,
+                mtp_lr_warmup_steps=self.cfg.mtp.lr_warmup_steps if mtp_lr is not None else 0,
             )
 
             if getattr(self.provider, "mtp_num_layers", None):

@@ -188,6 +188,44 @@ off_policy_correction:
 ```
 To enable TIS in SkyRL, set `tis_ratio_type` to either `token` or `sequence` to use a token-wise or sequence-wise correction term. If `tis_ratio_type` is `token`, `token_tis_ratio_clip_high` will be used for the clamping term $C$; if `sequence`, `sequence_tis_ratio_clip_high` will be used.
 
+## DPPO loss and ratio cap
+`policy_loss_type: dppo` implements [DPPO](https://arxiv.org/abs/2602.04879). For a token $y_t$, let $r_t = \pi_\theta(y_t) / \mu(y_t)$ be its importance ratio, where $\mu$ is the rollout policy (the rollout logprobs), and let $M_t \in \{0, 1\}$ be DPPO's trust-region mask. $M_t$ is 0 only when the token moves away from the rollout policy ($r_t > 1$ with $A_t > 0$, or $r_t < 1$ with $A_t < 0$) and its binary divergence (`dppo.dppo_type`: TV or KL) exceeds the threshold (`dppo.delta_high` for $A_t > 0$, `dppo.delta_low` for $A_t < 0$).
+
+### Without a cap (default)
+The loss is the DPPO paper's objective (Eq. 12):
+
+$$
+\mathcal{L}_t = -\,M_t \cdot r_t \cdot A_t
+$$
+
+Its gradient is $-\,M_t \cdot r_t \cdot A_t \cdot \nabla \log \pi_\theta(y_t)$, since $\nabla r_t = r_t \nabla \log \pi_\theta(y_t)$.
+
+The trust region bounds $|\pi_\theta - \mu|$, not $r_t$, so a token with a low rollout probability can keep a large weight: a token sampled with probability 0.001 that the trainer now gives 0.05 stays inside a 0.2 TV region with $r_t = 50$.
+
+### With a cap
+`dppo.ratio_cap` caps the weight at $c$, using the loss of [Tmax](https://github.com/hamishivi/tmax/blob/2c7f55e0e879cb16a21fe8cd6edbd08a976e43d3/training/open-instruct/open_instruct/grpo_utils.py) ([Ivison et al.](https://arxiv.org/abs/2606.23321)), which trains with $c = 10$:
+
+$$
+\mathcal{L}_t = -\,\textcolor{red}{\text{sg}\left[\min(r_t, c)\right]} \cdot M_t \cdot A_t \cdot \log \pi_\theta(y_t)
+$$
+
+where $\text{sg}$ stops the gradient. Its gradient is $-\,M_t \cdot \min(r_t, c) \cdot A_t \cdot \nabla \log \pi_\theta(y_t)$: the same as without a cap for $r_t \le c$, and with weight $c$ for $r_t > c$. A token above the cap still trains, with a bounded weight. (Capping the ratio inside the uncapped loss, $-\,M_t \cdot \min(r_t, c) \cdot A_t$, would instead give a token above the cap no gradient.) The DPPO paper itself uses no cap.
+
+```bash
+trainer.algorithm.dppo.ratio_cap=10.0
+```
+
+The default, `null`, is the uncapped loss. The cap must be at least 1.
+
+| | Without a cap | With `ratio_cap` $= c$ |
+|---|---|---|
+| Loss $\mathcal{L}_t$ | $-\,M_t\, r_t\, A_t$ | $-\,\text{sg}[\min(r_t, c)]\, M_t\, A_t \log \pi_\theta(y_t)$ |
+| Weight on $\nabla \log \pi_\theta(y_t)$ | $M_t\, r_t$ | $M_t \min(r_t, c)$ |
+| Score centering weight | $r$ inside the trust region | $\min(r, c)$ inside the trust region |
+| Logged `policy_loss` | value of the loss above | value of the loss above; not comparable with an uncapped run's |
+
+With a cap set, `dppo/ratio_capped_frac` logs the fraction of loss tokens inside the trust region whose weight was capped.
+
 ## Sequence Masking
 [Liu et. al 2025](https://yingru.notion.site/When-Speed-Kills-Stability-Demystifying-RL-Collapse-from-the-Training-Inference-Mismatch-271211a558b7808d8b12d403fd15edda) propose masking out sequences with sequence-level importance sampling ratios outside a given range (also used by [Deepseek v3.2](https://arxiv.org/pdf/2512.02556) and Cognition's [SWE-Grep](https://cognition.ai/blog/swe-grep)) to maintain training stability and tolerance for off-policy updates.
 
@@ -281,7 +319,7 @@ Here $\pi^S_\theta$ and $\tilde q$ are the trainer and the sampler renormalized 
 | `reinforce` | $1$: plain score centering |
 | `rollout_is` | $r \cdot \mathbb{1}[1-\epsilon_l < r < 1+\epsilon_h]$ (masked IS) |
 | `cispo` with `cispo_anchor: rollout` | $\text{clamp}(r, 1-\epsilon_l, 1+\epsilon_h)$; truncated IS with `cispo_eps_clip_low: 1.0` |
-| `dppo` | $r$ inside DPPO's trust region, which depends on the advantage's sign |
+| `dppo` | $r$ inside DPPO's trust region, which depends on the advantage's sign; $\min(r, c)$ with `dppo.ratio_cap: c` |
 
 A loss weighted by $\pi_\theta / \pi_{\text{old}}$ (`regular`, `dual_clip`, `gspo`, `sapo`, `cispo` with `cispo_anchor: old`) does not qualify: $\pi_{\text{old}}$ comes from the trainer itself, so that ratio never sees the training-inference mismatch.
 

@@ -141,6 +141,41 @@ def test_side_channel_concatenation_rejects_a_mix(side_channel):
             concatenate_generator_outputs(outputs)
 
 
+@pytest.mark.parametrize("missing_first", [False, True], ids=["missing last", "missing first"])
+def test_an_output_that_trains_nothing_gets_dummy_routes_shaped_as_the_others(missing_first):
+    """A generator's call whose rollouts all failed has no routes; concatenated with routed calls, as the fully-async
+    trainer does per group, each of its rows gets one route of distinct experts with the batch's [layers, topk]."""
+    routes = np.full((2, 3, 4), 7, dtype=np.uint8)
+    routed: GeneratorOutput = {
+        "prompt_token_ids": [[1]],
+        "response_ids": [[10, 11]],
+        "rewards": [1.0],
+        "loss_masks": [[1, 1]],
+        "stop_reasons": ["stop"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": [routes],
+    }
+    failed: GeneratorOutput = {
+        "prompt_token_ids": [[1], [1]],
+        "response_ids": [[12], [13]],
+        "rewards": [0.0, 0.0],
+        "loss_masks": [[0], [0]],
+        "stop_reasons": ["error", "error"],
+        "rollout_logprobs": None,
+        "rollout_expert_indices": None,
+    }
+    outputs = [failed, routed] if missing_first else [routed, failed]
+
+    out = concatenate_generator_outputs(outputs, routes_expected=True)
+
+    dummy = np.broadcast_to(np.arange(4, dtype=np.uint8), (1, 3, 4))
+    expected = [dummy, dummy, routes] if missing_first else [routes, dummy, dummy]
+    assert len(out["rollout_expert_indices"]) == 3
+    for got, want in zip(out["rollout_expert_indices"], expected):
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(got, want)
+
+
 def test_slice_generator_output_slices_each_component_of_a_dict_field():
     generator_output: GeneratorOutput = {
         "prompt_token_ids": [[1], [2], [3]],

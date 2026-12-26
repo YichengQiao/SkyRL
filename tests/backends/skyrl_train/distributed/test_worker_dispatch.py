@@ -7,7 +7,9 @@ dispatch is built via ``__new__`` with mocked actor groups and client.
 """
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -322,6 +324,43 @@ class TestSaveWeights:
 
         dispatch._broadcast_to_inference_engines.assert_called_once()
         assert dispatch.last_weight_sync_seconds >= 0.5
+
+    @pytest.mark.asyncio
+    async def test_transfer_does_not_queue_on_the_default_executor(self):
+        """The transfer must start while blocking calls hold every thread of the loop's default executor.
+
+        Harbor agents on the trainer's loop run their LLM calls through ``asyncio.to_thread``. The sync
+        pauses the engines, so those calls return only after it: a transfer queued behind them would
+        wait for the engines' request timeout."""
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(pool)
+        release = threading.Event()
+        held = loop.run_in_executor(None, release.wait)
+        # Free the thread after a while: a transfer queued behind it then runs late (and the test fails)
+        # instead of never (and the test hangs, as the cancellation waits for the transfer).
+        loop.call_later(2, release.set)
+        ran_while_held = []
+        dispatch = self._nccl_dispatch(lambda *args, **kwargs: ran_while_held.append(not release.is_set()))
+        try:
+            await dispatch.save_weights_for_sampler()
+        finally:
+            release.set()
+            await held
+            pool.shutdown()
+
+        assert ran_while_held == [True]
+
+    @pytest.mark.asyncio
+    async def test_transfer_sees_the_step_deadline(self):
+        """The transfer thread gets the caller's context, from which ``deadline.ray_get`` reads its budget."""
+        remaining = []
+        dispatch = self._nccl_dispatch(lambda *args, **kwargs: remaining.append(deadline.remaining()))
+
+        async with deadline.step_deadline(global_step=1, budget_s=60):
+            await dispatch.save_weights_for_sampler()
+
+        assert remaining[0] is not None and 0 < remaining[0] <= 60
 
     @pytest.mark.asyncio
     async def test_cancellation_waits_for_the_transfer_before_resuming(self):

@@ -205,6 +205,12 @@ def test_algorithm_loss_defaults():
     assert algorithm.grpo_norm_by_std is False
 
 
+@pytest.mark.parametrize("ratio_cap", [0.0, 0.5])
+def test_dppo_ratio_cap_below_one_is_rejected(ratio_cap):
+    with pytest.raises(ValueError, match="ratio_cap must be at least 1"):
+        SkyRLTrainConfig.from_cli_overrides([f"trainer.algorithm.dppo.ratio_cap={ratio_cap}"])
+
+
 def test_cli_overrides_empty_args():
     cfg = SkyRLTrainConfig.from_cli_overrides([])
     assert cfg.trainer.policy.model.path == "Qwen/Qwen2.5-1.5B-Instruct"

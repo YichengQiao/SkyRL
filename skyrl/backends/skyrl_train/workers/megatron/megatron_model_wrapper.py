@@ -45,12 +45,14 @@ from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
 )
 from skyrl.backends.skyrl_train.mtp.adapter import project_mtp_hidden_to_logits
 from skyrl.backends.skyrl_train.mtp.draft_loss import (
+    combine_depth_losses,
     mtp_draft_token_counts,
-    mtp_hard_label_draft_loss,
+    mtp_hard_label_depth_losses,
 )
 from skyrl.backends.skyrl_train.mtp.hidden_capture import (
     maybe_capture_mtp_hidden,
     native_mtp_disabled,
+    num_draft_depths,
 )
 from skyrl.backends.skyrl_train.mtp.soft_ce import (
     build_teacher_logits,
@@ -93,6 +95,12 @@ _MTP_OUTPUTS_MISSING = (
 )
 
 
+def _mtp_depth_metrics(depth_losses: torch.Tensor) -> dict:
+    """``mtp_d<j>_loss``: draft depth ``j``'s share of the mini-batch token mean, like ``mtp_loss`` (a ``_loss``
+    metric, so the microbatches' shares sum)."""
+    return {f"mtp_d{depth}_loss": value for depth, value in enumerate(depth_losses.detach().float().tolist(), 1)}
+
+
 class MegatronModelWrapper:
     def __init__(
         self,
@@ -117,8 +125,6 @@ class MegatronModelWrapper:
         self._fused_lm_head = self.cfg.fused_lm_head_logprob
         self._fused_lm_head_backend = self.cfg.fused_lm_head_logprob_backend
         self._fused_lm_head_block_sparse = self._fused_lm_head_backend == FusedLmHeadBackend.TRITON_BLOCK_SPARSE
-        if self._fused_lm_head_block_sparse and self.cfg.algorithm.enable_sample_support_replay:
-            raise ValueError("The triton_block_sparse fused LM-head backend does not support sample-support replay")
         # Pending grad-sync request recorded by `_defer_finalize_model_grads`, replayed
         # by `run_pending_grad_sync`. See those methods for why the sync is deferred.
         self._pending_grad_sync: Optional[dict] = None
@@ -307,7 +313,8 @@ class MegatronModelWrapper:
         return MicrobatchFeatures(
             packed=self.remove_microbatch_padding,
             sample_support=self.cfg.algorithm.enable_sample_support_replay,
-            block_sparse=block_sparse,
+            # Recorded sample support already supplies the sparsity, so no row mask or spans are built.
+            block_sparse=block_sparse and not self.cfg.algorithm.enable_sample_support_replay,
             mtp=mtp,
             mtp_hard_label=mtp_hard_label,
             fp8_enabled=self.fp8_enabled,
@@ -370,6 +377,7 @@ class MegatronModelWrapper:
                     chunk_size=self.cfg.logprobs_chunk_size,
                     compute_entropy=False,
                     entropy_requires_grad=False,
+                    fused_backend=self._fused_lm_head_backend,
                 ).logprobs
             elif fused_lm_head and loss_inputs.packed_targets is not None:
                 token_logprobs = from_parallel_hidden_to_logprobs_packed_sequences(
@@ -571,7 +579,7 @@ class MegatronModelWrapper:
         mtp_token_counts = (
             mtp_draft_token_counts(
                 micro_batches,
-                int(model_config.mtp_num_layers),
+                num_draft_depths(model_config.mtp_num_layers, self.cfg.mtp.train_depths),
                 loss_type=MTPLossType.HARD_LABEL,
                 packed=self.remove_microbatch_padding,
             )
@@ -689,6 +697,7 @@ class MegatronModelWrapper:
                     compute_entropy=compute_support_entropy,
                     entropy_requires_grad=compute_support_entropy and loss_config.use_entropy_loss,
                     centering_weight=centering_weight,
+                    fused_backend=self._fused_lm_head_backend,
                 )
                 token_logprobs = support_scores.logprobs
                 support_entropy = support_scores.entropy
@@ -812,7 +821,7 @@ class MegatronModelWrapper:
             # top-k when mtp_loss_topk is set). Each depth's masked sum is normalized over the whole optimizer
             # step: hard-label by the step's scored action tokens (mtp_draft_token_counts), distribution by
             # normalization.num_mtp_tokens, like entropy.
-            draft_loss = None
+            draft_loss = depth_losses = None
             if mtp_hard_label:
                 # forward_step stores the heads' hidden states for the fused LM head, their logits otherwise.
                 student_outputs = state.pop(
@@ -822,7 +831,7 @@ class MegatronModelWrapper:
                     "MTP training is on but loss_func got no MTP head outputs for the hard-label draft loss: "
                     f"{_MTP_OUTPUTS_MISSING}."
                 )
-                draft_loss = mtp_hard_label_draft_loss(
+                depth_losses = mtp_hard_label_depth_losses(
                     student_outputs,
                     fused=self._fused_lm_head,
                     lm_head_weight=state.get("lm_head_weight"),
@@ -841,6 +850,7 @@ class MegatronModelWrapper:
                     token_counts=mtp_token_counts,
                     softcap=self._logit_softcap,
                 )
+                draft_loss = combine_depth_losses(depth_losses, self.cfg.mtp.depth_loss_gamma)
                 student_outputs = None
             elif mtp_enabled:
                 student_logits_list = state.get(_MTP_STUDENT_LOGITS_KEY)
@@ -907,7 +917,8 @@ class MegatronModelWrapper:
                                 global_normalization_factor=num_layer_tokens,
                             )
                         )
-                draft_loss = torch.stack(per_layer_losses).mean()
+                depth_losses = torch.stack(per_layer_losses)
+                draft_loss = combine_depth_losses(depth_losses, self.cfg.mtp.depth_loss_gamma)
                 # Drop the dict's reference so the tensor is freed after this microbatch's backward
                 # (the autograd graph still holds it until then) instead of lingering.
                 del state[_MTP_STUDENT_LOGITS_KEY]
@@ -970,6 +981,7 @@ class MegatronModelWrapper:
                     metrics["loss_metrics/" + key] = value
                 if draft_loss is not None:
                     metrics["mtp_loss"] = draft_loss.detach().item()
+                    metrics.update(_mtp_depth_metrics(depth_losses))
                 return loss_output(loss, metrics)
 
             # RL path: add optional KL/entropy terms
@@ -1063,6 +1075,7 @@ class MegatronModelWrapper:
             }
             if draft_loss is not None:
                 metrics["mtp_loss"] = draft_loss.detach().item()
+                metrics.update(_mtp_depth_metrics(depth_losses))
             for k, v in loss_metrics.items():
                 metrics["loss_metrics/" + k] = v
             if centering_inputs is not None:
@@ -1101,7 +1114,9 @@ class MegatronModelWrapper:
             state: dict = {}
             student_hidden = None
             student_model = None
-            with maybe_capture_mtp_hidden(model, mtp_enabled) as capture:
+            with maybe_capture_mtp_hidden(
+                model, mtp_enabled, self.cfg.mtp.train_depths, self.cfg.mtp.depth_attention
+            ) as capture:
                 if self._fused_lm_head:
                     # output_processor returns decoder hidden states (not logits) and
                     # stashes the LM-head weight; loss_func then fuses the projection.

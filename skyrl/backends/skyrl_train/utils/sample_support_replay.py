@@ -9,6 +9,7 @@ from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
     PackedScatter,
     TokenLayout,
 )
+from skyrl.backends.skyrl_train.utils.numerics import LOGPROB_DTYPE
 from skyrl.backends.skyrl_train.utils.off_policy_correction_utils import MemberWeight
 from skyrl.backends.skyrl_train.utils.packed_ragged_tensor import PackedRaggedTensor
 from skyrl.backends.skyrl_train.utils.sample_support import (
@@ -21,6 +22,7 @@ from skyrl.backends.skyrl_train.utils.sample_support import (
     packed_support_logprobs,
     sample_support_token_rows,
 )
+from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 
 def missing_sample_support_message(backend: str) -> str:
@@ -147,10 +149,14 @@ class _ChunkedCandidateProjection(torch.autograd.Function):
     """Selected LM-head projection that never retains a ``[pairs, hidden]`` activation."""
 
     @staticmethod
-    def forward(ctx, hidden, weight, row_ids, token_ids, temperature, chunk_size):
+    def forward(ctx, hidden, weight, row_ids, token_ids, temperature, chunk_size, fused_backend):
         ctx.save_for_backward(hidden, weight, row_ids, token_ids)
         ctx.temperature = temperature
         ctx.chunk_size = chunk_size
+        if fused_backend in (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE):
+            # Recorded support is already candidate-sparse. Both Triton choices use that
+            # sparsity instead of constructing the dense LM-head backend's row mask/spans.
+            return _triton_candidate_projection(hidden, weight, row_ids, token_ids, temperature)
         output = torch.empty(token_ids.shape, dtype=torch.float32, device=hidden.device)
         for start in range(0, token_ids.numel(), chunk_size):
             end = min(start + chunk_size, token_ids.numel())
@@ -174,7 +180,22 @@ class _ChunkedCandidateProjection(torch.autograd.Function):
             if grad_weight is not None:
                 selected_hidden = hidden.index_select(0, chunk_rows).to(weight.dtype)
                 grad_weight.index_add_(0, chunk_tokens, chunk_grad.unsqueeze(1) * selected_hidden)
-        return grad_hidden, grad_weight, None, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None, None
+
+
+def _triton_candidate_projection(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    row_ids: torch.Tensor,
+    token_ids: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    """Import Triton only when a Triton backend is selected."""
+    from skyrl.backends.skyrl_train.distributed.megatron.fused_sample_support_triton import (
+        candidate_projection,
+    )
+
+    return candidate_projection(hidden, weight, row_ids, token_ids, temperature)
 
 
 def _project_candidate_pairs(
@@ -184,6 +205,7 @@ def _project_candidate_pairs(
     lm_head_weight: torch.Tensor,
     temperature: float,
     chunk_size: int | None,
+    fused_backend: FusedLmHeadBackend,
 ) -> torch.Tensor:
     """Project selected ``(token position, vocab row)`` pairs in bounded chunks."""
     if token_ids.numel() == 0:
@@ -201,7 +223,11 @@ def _project_candidate_pairs(
             token_ids,
             temperature,
             pair_chunk_size,
+            fused_backend,
         )
+
+    if fused_backend in (FusedLmHeadBackend.TRITON, FusedLmHeadBackend.TRITON_BLOCK_SPARSE):
+        return _triton_candidate_projection(hidden, lm_head_weight, row_ids, token_ids, temperature)
 
     output = torch.empty(token_ids.shape, dtype=torch.float32, device=hidden.device)
     for start in range(0, token_ids.numel(), pair_chunk_size):
@@ -248,7 +274,8 @@ def _tp_sum(local: torch.Tensor, tp_group: torch.distributed.ProcessGroup | None
     total = local.detach().clone()
     if tp_group is not None and torch.distributed.get_world_size(tp_group) > 1:
         torch.distributed.all_reduce(total, op=torch.distributed.ReduceOp.SUM, group=tp_group)
-    return total + local - local.detach()
+    # The zero-valued local term carries the gradient; every rank's value is the reduced total, bit for bit.
+    return total + (local - local.detach())
 
 
 @dataclass(frozen=True)
@@ -333,6 +360,7 @@ def _member_logits(
     lm_head_weight: torch.Tensor | None,
     temperature: float,
     chunk_size: int | None,
+    fused_backend: FusedLmHeadBackend,
 ) -> torch.Tensor:
     """This shard's member logits, gathered from the logits or projected from hidden states."""
     flat_source = logits_or_hidden.reshape(-1, logits_or_hidden.shape[-1])
@@ -349,7 +377,7 @@ def _member_logits(
                 f"[{vocab_start_index}, {vocab_end_index})"
             )
         local_values = _project_candidate_pairs(
-            flat_source, rows.local_positions, local_ids, lm_head_weight, temperature, chunk_size
+            flat_source, rows.local_positions, local_ids, lm_head_weight, temperature, chunk_size, fused_backend
         )
     # A vocabulary shard that owns no member of this microbatch would otherwise leave the backward
     # graph entirely -- `_project_candidate_pairs` short-circuits an empty pair list -- and both
@@ -371,6 +399,29 @@ class _RowNormalizers:
     row_entropy: torch.Tensor | None
 
 
+class _ShiftSupportToMax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, values, row_ids, anchor, maximum, peaked, tp_group):
+        ctx.save_for_backward(row_ids, anchor)
+        # Filled by the caller once the forward reduction is known; read only in backward.
+        ctx.peaked = peaked
+        ctx.num_rows = maximum.numel()
+        ctx.tp_group = tp_group
+        # Exactly zero at the anchor, which equals the maximum.
+        return values - maximum[row_ids]
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        row_ids, anchor = ctx.saved_tensors
+        # Rows whose maximum dominates rebuild its gradient from the others; flatter rows keep it directly.
+        rebuilt = anchor & ctx.peaked[row_ids]
+        grad = grad_output.masked_fill(rebuilt, 0.0)
+        row_sum = grad.new_zeros(ctx.num_rows).index_add_(0, row_ids, grad)
+        if ctx.tp_group is not None and torch.distributed.get_world_size(ctx.tp_group) > 1:
+            torch.distributed.all_reduce(row_sum, group=ctx.tp_group)
+        return torch.where(rebuilt, -row_sum[row_ids], grad), None, None, None, None, None
+
+
 def _row_normalizers(
     local_values: torch.Tensor,
     rows: _SupportRows,
@@ -381,33 +432,63 @@ def _row_normalizers(
 ) -> _RowNormalizers:
     """Reduce each row's max, normalizer and sampled-member logit across the vocabulary shards.
 
-    One MAX and one stacked SUM collective; entropy, H = log Z - E_p[l - max], is another row of the
-    same SUM because both terms are sums over the members Z already sums over.
+    On rows where the maximum dominates, exclude it before log1p; its backward entry is
+    reconstructed from the other entries across all shards.
     """
     local_max = torch.full((rows.num_rows,), float("-inf"), dtype=local_values.dtype, device=local_values.device)
     local_max.scatter_reduce_(0, rows.local_rows, local_values.detach(), reduce="amax", include_self=True)
     safe_max = torch.where(rows.projected_rows, _tp_max(local_max, tp_group), 0.0)
 
-    shifted = local_values - safe_max[rows.local_rows]
+    candidate = torch.where(
+        local_values.detach() == safe_max[rows.local_rows], -rows.local_vocab, torch.iinfo(torch.long).min
+    )
+    winner = torch.full((rows.num_rows,), torch.iinfo(torch.long).min, device=local_values.device, dtype=torch.long)
+    winner.scatter_reduce_(0, rows.local_rows, candidate, reduce="amax", include_self=True)
+    winner = _tp_max(winner, tp_group)
+    anchor = -rows.local_vocab == winner[rows.local_rows]
+    peaked = torch.empty(rows.num_rows, dtype=torch.bool, device=local_values.device)
+    shifted = _ShiftSupportToMax.apply(local_values, rows.local_rows, anchor, safe_max, peaked, tp_group)
     local_exp = shifted.exp()
     sampled_member = rows.local_vocab == rows.sampled_for_row[rows.local_rows]
-    local_stats = [rows.row_sum(local_exp), rows.row_sum(torch.where(sampled_member, local_values, 0.0))]
+    # `shifted` rounds z - max; its rounding error is exactly representable in the same dtype, so the
+    # sampled member's error rides the existing reduction and restores z_a - max exactly in fp64.
+    shift_error = (
+        local_values.detach().to(LOGPROB_DTYPE)
+        - safe_max[rows.local_rows].to(LOGPROB_DTYPE)
+        - shifted.detach().to(LOGPROB_DTYPE)
+    ).to(shifted.dtype)
+    local_stats = [
+        rows.row_sum(local_exp.masked_fill(anchor, 0.0)),
+        rows.row_sum(torch.where(anchor, local_exp, 0.0)),
+        rows.row_sum(torch.where(sampled_member, shifted, 0.0)),
+        rows.row_sum(torch.where(sampled_member, shift_error, 0.0)),
+    ]
     if compute_entropy:
         weights = local_exp if entropy_requires_grad else local_exp.detach()
         local_stats.append(rows.row_sum(weights * (shifted if entropy_requires_grad else shifted.detach())))
     global_stats = _tp_sum(torch.stack(local_stats), tp_group)
-    denominator, sampled_score = global_stats[0], global_stats[1]
-    log_denominator = torch.where(rows.projected_rows, denominator, 1.0).log()
-    row_logprobs = torch.where(rows.projected_rows, sampled_score - safe_max - log_denominator, 0.0)
+    tail, top, sampled_score, sampled_shift_error = global_stats[0], global_stats[1], global_stats[2], global_stats[3]
+    # Exclude the maximum (top = exp(0) = 1) only where it dominates; on flatter rows top - 1 (exactly
+    # zero) keeps its gradient direct, since rebuilding it from the others would cancel.
+    torch.lt(tail.detach(), 1.0, out=peaked)
+    excess = tail + torch.where(peaked, 0.0, top - 1.0)
+    denominator = 1.0 + excess
+    log_denominator = torch.log1p(excess)
+    # Finish z_a - max - log_denominator in fp64 so the log-ratio is not rounded at |log p|
+    # (numerics.selected_log_softmax). The gradient stays on `sampled_score`, as the shift-to-max backward needs.
+    sampled = sampled_score.to(LOGPROB_DTYPE) + sampled_shift_error.detach().to(LOGPROB_DTYPE)
+    row_logprobs = torch.where(rows.projected_rows, sampled - log_denominator.to(LOGPROB_DTYPE), 0.0)
 
     row_entropy = None
     if compute_entropy:
-        weighted_sum = global_stats[2] if entropy_requires_grad else global_stats[2].detach()
+        weighted_sum = global_stats[4] if entropy_requires_grad else global_stats[4].detach()
         safe_denominator = torch.where(
             rows.projected_rows, denominator if entropy_requires_grad else denominator.detach(), 1.0
         )
         row_entropy = torch.where(
-            rows.projected_rows, safe_denominator.log() - weighted_sum / safe_denominator, 0.0
+            rows.projected_rows,
+            (log_denominator if entropy_requires_grad else log_denominator.detach()) - weighted_sum / safe_denominator,
+            0.0,
         ).clamp_min(0.0)
     return _RowNormalizers(
         shifted=shifted, log_denominator=log_denominator, row_logprobs=row_logprobs, row_entropy=row_entropy
@@ -508,6 +589,7 @@ def sample_support_scores(
     temperature: float = 1.0,
     chunk_size: int | None = None,
     centering_weight: MemberWeight | None = None,
+    fused_backend: FusedLmHeadBackend = FusedLmHeadBackend.TORCH,
 ) -> SampleSupportScores:
     """Renormalize over each token's recorded support members.
 
@@ -551,6 +633,7 @@ def sample_support_scores(
         lm_head_weight=lm_head_weight,
         temperature=temperature,
         chunk_size=chunk_size,
+        fused_backend=fused_backend,
     )
     normalizers = _row_normalizers(
         local_values,
@@ -593,6 +676,7 @@ def score_aligned_sample_support(
     temperature: float = 1.0,
     chunk_size: int | None = None,
     centering_weight: MemberWeight | None = None,
+    fused_backend: FusedLmHeadBackend = FusedLmHeadBackend.TORCH,
 ) -> SampleSupportScores:
     """Score token-aligned recorded support rows."""
     scores = sample_support_scores(
@@ -609,6 +693,7 @@ def score_aligned_sample_support(
         temperature=temperature if lm_head_weight is not None else 1.0,
         chunk_size=chunk_size,
         centering_weight=centering_weight,
+        fused_backend=fused_backend,
     )
     unsupported_loss_active = aligned_loss_mask & ~scores.valid_mask
     if unsupported_loss_active.any():
@@ -684,6 +769,7 @@ def score_prepared_sample_support(
     lm_head_weight: torch.Tensor | None,
     temperature: float,
     chunk_size: int | None,
+    fused_backend: FusedLmHeadBackend = FusedLmHeadBackend.TORCH,
     compute_entropy: bool = False,
     entropy_requires_grad: bool = False,
     centering_weight: MemberWeight | None = None,
@@ -705,6 +791,7 @@ def score_prepared_sample_support(
         temperature=temperature,
         chunk_size=chunk_size,
         centering_weight=centering_weight,
+        fused_backend=fused_backend,
     )
     if scatter is None:
         return scores

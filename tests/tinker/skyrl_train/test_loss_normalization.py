@@ -21,10 +21,10 @@ def test_ppo_thresholds_map_to_eps_clip():
     assert config == pytest.approx({"eps_clip_low": 0.2, "eps_clip_high": 0.28})
 
 
-def test_dppo_deltas_are_nested_under_dppo():
-    loss_fn, config = _normalize(None, "policy", "dppo", {"delta_low": 0.2, "delta_high": 0.3})
+def test_dppo_keys_are_nested_under_dppo():
+    loss_fn, config = _normalize(None, "policy", "dppo", {"delta_low": 0.2, "delta_high": 0.3, "ratio_cap": 10.0})
     assert loss_fn == "dppo"
-    assert config == {"dppo": {"delta_low": 0.2, "delta_high": 0.3}}
+    assert config == {"dppo": {"delta_low": 0.2, "delta_high": 0.3, "ratio_cap": 10.0}}
 
 
 def test_dppo_partial_deltas():

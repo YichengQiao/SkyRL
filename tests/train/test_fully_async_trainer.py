@@ -5,7 +5,9 @@ UID tracking, and the consumer's exhaustion-aware buffer drain.
 """
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,6 +21,7 @@ from skyrl.train.fully_async_trainer import (
     _AsyncStalenessManager,
 )
 from skyrl.train.trainer import RayPPOTrainer
+from skyrl.train.utils import deadline
 from skyrl.train.utils.async_utils import BackgroundFailure
 
 
@@ -365,7 +368,7 @@ def test_subclass_hooks_run_in_order_around_the_step(monkeypatch):
     step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"]])
 
     async def _collect(*_args, **_kwargs):
-        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+        return [SimpleNamespace(uid=uid, generator_output={}) for uid in next(step_groups)], [], False
 
     async def _train(*_args, **_kwargs):
         order.append("train")
@@ -494,3 +497,140 @@ def test_the_async_trainer_logs_every_metric_the_sync_trainer_logs(monkeypatch):
             assert step["trainer/tokens_per_second_per_gpu"] == pytest.approx(
                 4 / (step["timing/train_critic_and_policy"] * 2)
             )
+
+
+# ---------------------------------------------------------------------------
+# Trajectory IDs for on_step_end
+# ---------------------------------------------------------------------------
+
+
+def test_the_batch_trajectory_ids_line_up_with_the_merged_rows(monkeypatch):
+    """With merge_stepwise_output, each two-turn trajectory becomes one training row. The IDs passed to
+    on_step_end must describe those two rows, not the four pre-merge turns."""
+    from unittest.mock import MagicMock
+
+    from skyrl.train.generators.base import TrajectoryID
+    from tests.train.test_rl_callbacks import (
+        DummyDataset,
+        _build_test_cfg,
+        _stub_training_input,
+    )
+
+    cfg = _build_test_cfg()
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+    cfg.generator.step_wise_trajectories = True
+    cfg.generator.merge_stepwise_output = True
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=MagicMock(),
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+
+    def two_turns(uid, reward):
+        # Turn 2's prompt extends turn 1's prompt and response, so the two merge into one row.
+        tid = TrajectoryID(uid, 0)
+        return GeneratedOutputGroup(
+            generator_output={
+                "prompt_token_ids": [[10], [10, 20, 30]],
+                "response_ids": [[20], [40]],
+                "rewards": [[0.0], [reward]],
+                "loss_masks": [[1], [1]],
+                "stop_reasons": ["continue", "eos"],
+                "rollout_logprobs": [[-0.5], [-0.3]],
+                "rollout_metrics": {},
+                "trajectory_ids": [tid, tid],
+                "is_last_step": [False, True],
+            },
+            uid=uid,
+            global_step_when_scheduled=trainer.global_step,
+        )
+
+    trained = {}
+
+    def convert_to_training_input(generator_output, uids):
+        trained["rows"] = len(generator_output["response_ids"])
+        return _stub_training_input()
+
+    monkeypatch.setattr(trainer, "convert_to_training_input", convert_to_training_input)
+    trainer.convert_generation_group_mini_batch_to_training_input([two_turns("uid-0", 1.0), two_turns("uid-1", 0.0)])
+
+    assert trained["rows"] == 2
+    assert trainer._batch_trajectory_ids == [TrajectoryID("uid-0", 0), TrajectoryID("uid-1", 0)]
+
+
+# ---------------------------------------------------------------------------
+# The trainer's blocking calls run on its own threads
+# ---------------------------------------------------------------------------
+
+
+class _TrainingBatch(dict):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.metadata = {"uids": []}
+
+
+def _training_step_trainer(on_fwd) -> FullyAsyncRayPPOTrainer:
+    """A trainer whose ``_run_training`` runs with every model call stubbed; ``on_fwd`` runs in place of
+    ``fwd_logprobs_values_reward``, the step's first blocking call."""
+    trainer = FullyAsyncRayPPOTrainer.__new__(FullyAsyncRayPPOTrainer)
+    trainer.all_timings, trainer.all_metrics = {}, {}
+    trainer.cfg = SimpleNamespace(
+        trainer=SimpleNamespace(algorithm=SimpleNamespace(use_kl_in_reward=False), dump_data_batch=False)
+    )
+
+    def fwd_logprobs_values_reward(training_input):
+        on_fwd()
+        return training_input
+
+    trainer.fwd_logprobs_values_reward = fwd_logprobs_values_reward
+    trainer.compute_advantages_and_returns = lambda training_input: training_input
+    trainer.train_critic_and_policy = lambda _training_input: {}
+    trainer.training_throughput_metrics = lambda _training_input: {}
+    return trainer
+
+
+@pytest.mark.asyncio
+async def test_training_step_does_not_queue_on_the_default_executor():
+    """The training step must start while blocking calls hold every thread of the loop's default executor.
+
+    Harbor agents on the trainer's loop run their LLM calls through ``asyncio.to_thread``. When the engines
+    are paused for the step (as the partial-rollout trainer does), those calls return only after it: a step
+    queued behind them would wait for the engines' request timeout."""
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    release = threading.Event()
+    held = loop.run_in_executor(None, release.wait)
+    # Free the thread after a while: a step queued behind it then runs late (and the test fails) instead of
+    # never (and the test hangs).
+    loop.call_later(2, release.set)
+    ran_while_held = []
+    trainer = _training_step_trainer(lambda: ran_while_held.append(not release.is_set()))
+    try:
+        await trainer._run_training(_TrainingBatch(rewards=None))
+    finally:
+        release.set()
+        await held
+        pool.shutdown()
+
+    assert ran_while_held == [True]
+
+
+@pytest.mark.asyncio
+async def test_training_step_sees_the_step_deadline():
+    """The trainer's threads get the caller's context, from which ``deadline.ray_get`` reads its budget."""
+    remaining = []
+    trainer = _training_step_trainer(lambda: remaining.append(deadline.remaining()))
+
+    async with deadline.step_deadline(global_step=1, budget_s=60):
+        await trainer._run_training(_TrainingBatch(rewards=None))
+
+    assert remaining[0] is not None and 0 < remaining[0] <= 60

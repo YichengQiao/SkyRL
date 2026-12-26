@@ -1,5 +1,7 @@
 """Tests for the score-centering loss terms and the member weights they share with each loss."""
 
+import math
+
 import pytest
 import torch
 
@@ -31,6 +33,9 @@ CISPO_ROLLOUT = AlgorithmConfig(
     policy_loss_type="cispo", cispo=CISPOConfig(cispo_eps_clip_low=1.0, cispo_eps_clip_high=0.1, cispo_anchor="rollout")
 )
 DPPO = AlgorithmConfig(policy_loss_type="dppo", dppo=DPPOConfig(dppo_type="binary_tv", delta_low=0.05, delta_high=0.1))
+DPPO_CAPPED = AlgorithmConfig(
+    policy_loss_type="dppo", dppo=DPPOConfig(dppo_type="binary_tv", delta_low=0.05, delta_high=0.1, ratio_cap=1.2)
+)
 
 
 def _loss_inputs(seed: int = 0):
@@ -103,6 +108,69 @@ def test_dppo_matches_its_reference_mask(dppo_type, delta):
     assert 0 < metrics["clip_ratio"] < 1
 
 
+def _dppo_score_grad(config: AlgorithmConfig, seed: int):
+    log_probs, rollout_logprobs, advantages, loss_mask = _loss_inputs(seed)
+    loss, metrics = dppo_policy_loss(
+        log_probs, None, advantages, config, loss_mask=loss_mask, rollout_logprobs=rollout_logprobs
+    )
+    loss.backward()
+    return log_probs, rollout_logprobs, advantages, loss_mask, metrics
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_capped_dppo_weights_the_score_by_its_centering_weight(seed):
+    """With ``ratio_cap`` the kept tokens' gradient is ``A · min(r, c) · ∇log π``, and that
+    weight is the one score centering applies over the support."""
+    log_probs, rollout_logprobs, advantages, loss_mask, metrics = _dppo_score_grad(DPPO_CAPPED, seed)
+
+    trainer = log_probs.detach()
+    weight = score_centering_weight(PolicyLossType.DPPO, DPPO_CAPPED)
+    f = torch.where(
+        advantages < 0,
+        weight.weights(trainer, rollout_logprobs, negative_advantage=True),
+        weight.weights(trainer, rollout_logprobs, negative_advantage=False),
+    )
+    torch.testing.assert_close(log_probs.grad, -(advantages * f * loss_mask))
+
+    diff = trainer.exp() - rollout_logprobs.exp()
+    keep = torch.where(advantages > 0, diff <= 0.1, -diff <= 0.05)
+    ratio = (trainer - rollout_logprobs).exp()
+    torch.testing.assert_close(f, torch.where(keep, ratio.clamp(max=1.2), 0.0))
+    capped = ((ratio > 1.2) & keep & loss_mask.bool()).sum() / loss_mask.sum()
+    assert metrics["dppo/ratio_capped_frac"] == pytest.approx(capped.item()) and capped > 0
+
+
+def test_a_dppo_cap_that_never_fires_keeps_the_uncapped_gradient():
+    never_fires = AlgorithmConfig(
+        policy_loss_type="dppo", dppo=DPPOConfig(dppo_type="binary_tv", delta_low=0.05, delta_high=0.1, ratio_cap=1e6)
+    )
+    capped, *_, metrics = _dppo_score_grad(never_fires, seed=0)
+    uncapped, *_, uncapped_metrics = _dppo_score_grad(DPPO, seed=0)
+
+    torch.testing.assert_close(capped.grad, uncapped.grad)
+    assert metrics["dppo/ratio_capped_frac"] == 0.0 and "dppo/ratio_capped_frac" not in uncapped_metrics
+
+
+def test_capped_dppo_keeps_the_gradient_past_the_log_ratio_clip():
+    """The capped loss puts a detached weight on ∇log π, so a token with ``log r > 20`` gets ``A · c · ∇log π``
+    (as in the reference) instead of the uncapped loss's zero, and score centering's weight follows."""
+    sampler = torch.tensor([[-30.0, -1.0, -1.0]], dtype=torch.float64)
+    log_probs = torch.tensor([[-5.0, -1.0, -0.9]], dtype=torch.float64, requires_grad=True)
+    advantages = torch.ones_like(sampler)
+    config = AlgorithmConfig(policy_loss_type="dppo", dppo=DPPOConfig(delta_low=0.2, delta_high=0.2, ratio_cap=3.0))
+
+    loss, _ = dppo_policy_loss(log_probs, None, advantages, config, rollout_logprobs=sampler)
+    loss.backward()
+
+    # log r = 25 (past the clip, capped), 0, and 0.1 (below the cap).
+    expected = torch.tensor([[3.0, 1.0, math.exp(0.1)]], dtype=torch.float64)
+    torch.testing.assert_close(log_probs.grad, -expected)
+    region = DPPOTrustRegion.from_config(config.dppo)
+    torch.testing.assert_close(region.weights(log_probs.detach(), sampler), expected)
+    uncapped = DPPOTrustRegion.from_config(DPPOConfig(delta_low=0.2, delta_high=0.2))
+    assert uncapped.weights(log_probs.detach(), sampler)[0, 0] == 0.0
+
+
 def test_rollout_is_without_centering_matches_its_calibrated_policy_gradient():
     log_probs, rollout_logprobs, advantages, loss_mask = _loss_inputs()
 
@@ -166,6 +234,9 @@ def test_each_sampler_anchored_loss_has_its_own_weight():
     assert score_centering_weight(PolicyLossType.CISPO, CISPO_ROLLOUT) == RatioClamp(low=0.0, high=1.1)
     assert score_centering_weight(PolicyLossType.DPPO, DPPO) == DPPOTrustRegion(
         DPPOType.BINARY_TV, delta_low=0.05, delta_high=0.1
+    )
+    assert score_centering_weight(PolicyLossType.DPPO, DPPO_CAPPED) == DPPOTrustRegion(
+        DPPOType.BINARY_TV, delta_low=0.05, delta_high=0.1, ratio_cap=1.2
     )
 
 

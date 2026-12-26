@@ -46,13 +46,13 @@ def test_forward_backward_input_accepts_ppo_critic_value_clip():
     assert req.loss_fn_config == {"value_clip": 0.2}
 
 
-def test_forward_backward_input_accepts_dppo_delta_keys():
+def test_forward_backward_input_accepts_dppo_keys():
     req = api.ForwardBackwardInput(
         data=[_make_datum()],
         loss_fn="dppo",
-        loss_fn_config={"delta_low": 0.2, "delta_high": 0.2},
+        loss_fn_config={"delta_low": 0.2, "delta_high": 0.2, "ratio_cap": 10.0},
     )
-    assert req.loss_fn_config == {"delta_low": 0.2, "delta_high": 0.2}
+    assert req.loss_fn_config == {"delta_low": 0.2, "delta_high": 0.2, "ratio_cap": 10.0}
 
 
 def test_forward_backward_input_rejects_invalid_dppo_loss_fn_config_keys():

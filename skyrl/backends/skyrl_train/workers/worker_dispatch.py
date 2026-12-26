@@ -9,9 +9,12 @@ The trainer interacts with the worker dispatch if all models are always on GPU.
 """
 
 import asyncio
+import contextvars
+import functools
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 from ray import ObjectRef
@@ -49,6 +52,9 @@ class WorkerDispatch:
 
     Handles automatic offload/onload when colocate_all=True.
     """
+
+    # The thread that runs the blocking weight transfer; created on the first sync.
+    _weight_sync_executor: Optional[ThreadPoolExecutor] = None
 
     def __init__(
         self,
@@ -840,6 +846,23 @@ class WorkerDispatch:
             return {}
         return {"sync_weights_only_transfer": self.last_weight_sync_seconds}
 
+    def _run_on_weight_sync_thread(self, fn: Callable[[], None]) -> "asyncio.Future[None]":
+        """Run ``fn`` on this dispatch's weight-sync thread with the caller's context variables.
+
+        Like ``asyncio.to_thread``, but not on the event loop's default executor. Code that shares
+        the loop can fill that pool with calls that wait on the inference engines, such as Harbor
+        agents that run their blocking LLM calls through ``asyncio.to_thread``. The sync pauses
+        the engines, so those calls finish only after the sync, and a transfer queued behind
+        them would wait until they time out. The context is copied because
+        ``deadline.ray_get`` reads the step deadline from it.
+        """
+        if self._weight_sync_executor is None:
+            self._weight_sync_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skyrl-weight-sync")
+        context = contextvars.copy_context()
+        return asyncio.get_running_loop().run_in_executor(
+            self._weight_sync_executor, functools.partial(context.run, fn)
+        )
+
     async def _prepare_for_weight_sync(self, adapter_only_sync: bool = False) -> None:
         """Prepare colocated trainer/engine residency for sampler weight sync."""
         if not self.colocate_all:
@@ -949,7 +972,8 @@ class WorkerDispatch:
 
             The transfer blocks on ``ray.get`` for the whole broadcast, so it runs in a
             worker thread: on the event loop it would stall every coroutine sharing the
-            loop (the fully-async generators) and expire their timeouts. A cancellation
+            loop (the fully-async generators) and expire their timeouts. The thread is
+            this dispatch's own (see :meth:`_run_on_weight_sync_thread`). A cancellation
             waits for the transfer to finish before propagating (chained to the transfer's
             error, if any), so the enclosing resume bracket never resumes generation onto
             partially transferred weights.
@@ -961,7 +985,7 @@ class WorkerDispatch:
             """
             start = time.perf_counter()
             with deadline.operation("broadcast_to_inference_engines"):
-                transfer = asyncio.ensure_future(asyncio.to_thread(_transfer))
+                transfer = asyncio.ensure_future(self._run_on_weight_sync_thread(_transfer))
                 cancelled = False
                 while not transfer.done():
                     try:
